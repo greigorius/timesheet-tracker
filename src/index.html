@@ -711,6 +711,7 @@ td.dim{color:var(--muted)}
       </select>
       <div class="fsep"></div>
       <span class="fcount" id="fCount">— rows</span>
+      <span class="fcount" id="dataAge" style="margin-left:8px"></span>
     </div>
     <div class="tbl-wrap">
       <table>
@@ -1672,47 +1673,101 @@ let _loadGen = 0;
 let _loadPartial      = false; // stream stopped early but kept whatever real rows it had
 let _loadDemoFallback = false; // nothing loaded at all — showing demo data instead
 
+// ── Saved copy of the hours (this browser) ──────────────────────────────────
+// The full Notion load takes a while, so the last successful load is kept in
+// this browser and shown instantly on open; a fresh load then runs in the
+// background and replaces it when complete. Only complete loads are saved.
+const ENTRIES_CACHE_KEY='adl-ts-entries-v1';
+let _showingSaved=false;   // true while the table shows saved/previous data during a refresh
+function saveEntriesCache(entries){
+  try{ localStorage.setItem(ENTRIES_CACHE_KEY,JSON.stringify({savedAt:new Date().toISOString(),entries})); }
+  catch(e){ console.warn('Could not save hours to browser storage:',e.message); }
+}
+function readEntriesCache(){
+  try{
+    const raw=localStorage.getItem(ENTRIES_CACHE_KEY);
+    if(!raw) return null;
+    const c=JSON.parse(raw);
+    return (c&&Array.isArray(c.entries)&&c.entries.length)?c:null;
+  }catch(e){ return null; }
+}
+function fmtAge(iso){
+  const d=new Date(iso), mins=Math.round((Date.now()-d)/60000);
+  if(mins<1) return 'just now';
+  if(mins<60) return mins+' min ago';
+  const hrs=Math.round(mins/60);
+  if(hrs<24) return hrs+' hr'+(hrs===1?'':'s')+' ago';
+  return d.toLocaleDateString('en-GB',{day:'numeric',month:'short'})+' '+d.toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'});
+}
+function setDataAge(text,color){
+  const el=document.getElementById('dataAge');
+  if(!el) return;
+  el.textContent=text||'';
+  el.style.color=color||'';
+}
+
 async function loadData(){
-  allEntries = [];
   _loadPartial = false;
-  _notionLoadComplete = false;
   _loadDemoFallback = false;
+  _notionLoadComplete = false;
   const gen = ++_loadGen;
-  // Show immediate loading state in the table
-  document.getElementById('logBody').innerHTML =
-    '<tr><td colspan="12"><div class="empty"><span class="spin"></span> Loading…</div></td></tr>';
-  document.getElementById('breakdownBody').innerHTML =
-    '<div class="empty"><span class="spin"></span> Loading…</div>';
-  document.getElementById('fCount').textContent = 'Loading…';
 
   const useLive = cfg.proxyUrl === DEFAULT_PROXY || (cfg.proxyUrl && cfg.proxyUrl !== DEFAULT_PROXY);
-  if(useLive){
-    try{
-      await streamNotionEntries(onPageLoaded, gen);
-      if(_loadGen === gen){ _notionLoadComplete = true; renderReconcile(); }
-    }catch(e){
-      if(_loadGen !== gen) return; // superseded — discard
-      if(allEntries.length){
-        // Partial success — keep the real rows already streamed in rather than
-        // discarding them. A single flaky page (e.g. a transient 502) shouldn't
-        // wipe out an otherwise-successful load.
-        console.warn('Notion load interrupted after '+allEntries.length+' rows:', e.message);
-        _loadPartial = true;
-        toast('Notion load interrupted ('+e.message+') — showing '+allEntries.length+' row(s) loaded so far. Click Refresh to retry.', 'w');
-        _renderAll();
-      } else {
-        // Nothing loaded at all (e.g. the very first page failed) — fall back
-        // to demo data so the cockpit isn't blank, but flag it clearly.
-        console.warn('Notion fetch failed, falling back to demo data:', e.message);
-        _loadDemoFallback = true;
-        allEntries = demoEntries();
-        _renderAll();
-        toast('Could not reach Notion ('+e.message+') — showing demo data. Click Refresh to retry.', 'e');
-      }
-    }
+  if(!useLive){ allEntries = demoEntries(); _renderAll(); return; }
+
+  // 1. Show what we already have — the current data (on a refresh) or the
+  //    saved copy (on page open) — so filtering works straight away.
+  const saved = allEntries.length ? null : readEntriesCache();
+  if(saved){ allEntries = saved.entries; _renderAll(); }
+  const haveData = allEntries.length > 0;
+  _showingSaved = haveData;
+  if(haveData){
+    setDataAge('· '+(saved?'saved '+fmtAge(saved.savedAt):'showing current data')+' — updating from Notion…','var(--amber)');
   } else {
-    allEntries = demoEntries();
+    document.getElementById('logBody').innerHTML =
+      '<tr><td colspan="12"><div class="empty"><span class="spin"></span> Loading…</div></td></tr>';
+    document.getElementById('breakdownBody').innerHTML =
+      '<div class="empty"><span class="spin"></span> Loading…</div>';
+    document.getElementById('fCount').textContent = 'Loading…';
+    setDataAge('');
+  }
+
+  // 2. Fetch everything fresh. With data already on screen, collect into a
+  //    buffer and swap it in at the end so the table and filters don't jump.
+  const buffer = [];
+  const onPage = haveData
+    ? (rows)=>{ buffer.push(...rows); setDataAge('· updating from Notion… '+buffer.length+' rows','var(--amber)'); }
+    : (rows)=>{ buffer.push(...rows); onPageLoaded(rows); };
+  if(!haveData) allEntries = [];
+  try{
+    await streamNotionEntries(onPage, gen);
+    if(_loadGen !== gen) return; // superseded by a newer load
+    allEntries = buffer;
+    _showingSaved = false;
     _renderAll();
+    saveEntriesCache(allEntries);
+    setDataAge('· up to date','var(--green)');
+    _notionLoadComplete = true;
+    renderReconcile();
+  }catch(e){
+    if(_loadGen !== gen) return; // superseded — discard
+    if(haveData){
+      // Keep showing what we had rather than a half-loaded set.
+      setDataAge('· could not refresh from Notion — showing '+(saved?'saved copy from '+fmtAge(saved.savedAt):'previous data'),'var(--red-bright)');
+      toast('Could not refresh hours from Notion ('+e.message+'). Showing the last loaded data — click Refresh to retry.','w');
+    } else if(buffer.length){
+      console.warn('Notion load interrupted after '+buffer.length+' rows:', e.message);
+      allEntries = buffer;
+      _loadPartial = true;
+      toast('Notion load interrupted ('+e.message+') — showing '+allEntries.length+' row(s) loaded so far. Click Refresh to retry.', 'w');
+      _renderAll();
+    } else {
+      console.warn('Notion fetch failed, falling back to demo data:', e.message);
+      _loadDemoFallback = true;
+      allEntries = demoEntries();
+      _renderAll();
+      toast('Could not reach Notion ('+e.message+') — showing demo data. Click Refresh to retry.', 'e');
+    }
   }
 }
 
@@ -1800,7 +1855,7 @@ async function streamNotionEntries(onPage, gen){
     hasMore = data.has_more || false;
     startCursor = data.next_cursor;
     console.log('[stream] page', pageNum, '— rows so far:', allEntries.length, '| has_more:', hasMore);
-    if(hasMore){
+    if(hasMore && !_showingSaved){
       document.getElementById('fCount').textContent =
         allEntries.length + ' rows (loading…)';
       // Brief pause between pages — the proxy caches relation titles after the
@@ -1907,11 +1962,19 @@ function populateFilters(){
   const vPers=document.getElementById('personFilter');
   const cCli =document.getElementById('chartClientFilter');
   const cProj=document.getElementById('chartProjectFilter');
-  fProj.innerHTML='<option value="">All projects</option>'+projects.map(p=>'<option>'+esc(p)+'</option>').join('');
-  fPers.innerHTML='<option value="">All people</option>'+people.map(p=>'<option>'+esc(p)+'</option>').join('');
-  vPers.innerHTML='<option value="">All people</option>'+people.map(p=>'<option>'+esc(p)+'</option>').join('');
-  if(cCli) cCli.innerHTML='<option value="">All clients</option>'+clients.map(c=>'<option>'+esc(c)+'</option>').join('');
-  if(cProj) cProj.innerHTML='<option value="">All projects</option>'+projects.map(p=>'<option>'+esc(p)+'</option>').join('');
+  // Rebuild the option lists but keep whatever the user had selected, so a
+  // background refresh of the data never resets their filters.
+  const fill=(sel,allLabel,vals)=>{
+    if(!sel) return;
+    const cur=sel.value;
+    sel.innerHTML='<option value="">'+allLabel+'</option>'+vals.map(v=>'<option>'+esc(v)+'</option>').join('');
+    if(cur&&vals.includes(cur)) sel.value=cur;
+  };
+  fill(fProj,'All projects',projects);
+  fill(fPers,'All people',people);
+  fill(vPers,'All people',people);
+  fill(cCli,'All clients',clients);
+  fill(cProj,'All projects',projects);
   refreshChartItemFilter();
 }
 
