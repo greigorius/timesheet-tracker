@@ -1610,6 +1610,15 @@ function normFileName(n){
   // Dropbox autorename adds " (1)" etc. before the extension; Notion stores the original name.
   return String(n||'').trim().replace(/ \(\d+\)(\.[^.]+)$/,'$1').toLowerCase();
 }
+// Looser key for the Processed-vs-Notion check only: treats spelling variants of the
+// same timesheet as one — "2026_WK30_JimKenney", "2026-W30_Jim Kenney" and
+// "2026-W30_JimKenney" all match — so files imported under an older naming style
+// aren't reported as missing. (Import de-duplication still uses exact names.)
+function reconKey(n){
+  const s=normFileName(n).replace(/\s+/g,'');
+  const m=s.match(/^(\d{4})[-_]wk?(\d{1,2})[-_](.+)$/);
+  return m ? m[1]+'-w'+m[2].padStart(2,'0')+'_'+m[3] : s;
+}
 function notionRowCountFor(name){
   const key=normFileName(name);
   return allEntries.filter(e=>normFileName(e.sourceFile)===key).length;
@@ -1648,8 +1657,10 @@ function renderReconcile(){
   }
   const cutoff=new Date(Date.now()-RECON_DAYS*864e5).toISOString().slice(0,10);
   const recent=processedFiles.filter(f=>!f.modified||String(f.modified).slice(0,10)>=cutoff);
-  const inNotion=new Set(allEntries.map(e=>normFileName(e.sourceFile)).filter(Boolean));
-  const missing=recent.filter(f=>!inNotion.has(normFileName(f.name)))
+  const inNotion=new Set(allEntries.map(e=>reconKey(e.sourceFile)).filter(Boolean));
+  // Same file in several folders (e.g. copies across week folders) is listed once.
+  const seen=new Set();
+  const missing=recent.filter(f=>{const k=reconKey(f.name); if(inNotion.has(k)||seen.has(k)) return false; seen.add(k); return true;})
     .sort((a,b)=>String(b.modified||'').localeCompare(String(a.modified||'')));
   if(!missing.length){
     box.innerHTML=`<div class="recon good"><div class="recon-h">✓ All ${recent.length} file${recent.length===1?'':'s'} in Processed (last ${RECON_DAYS} days) are in Notion</div></div>`;
