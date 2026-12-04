@@ -1424,7 +1424,7 @@ function isCheckedClean(file){
 function addToQueue(file){
   if(!file||importQueue.find(q=>q.name===file.name)) return;
   if(!isCheckedClean(file)){ toast(file.name+': check the file before queueing it','w'); return; }
-  importQueue.push({name:file.name,size:file.size||'',modified:file.modified||'',status:'pending',detail:''});
+  importQueue.push({name:file.name,size:file.size||'',modified:file.modified||'',status:'pending',detail:'',expected:sheetRowCount(file.name)});
   renderQueue();
   renderFileListUI();
   document.getElementById('step2num').className='step-num done';
@@ -1433,7 +1433,7 @@ function addToQueue(file){
 function addAllToQueue(){
   scannedFiles.filter(f=>!importedFileNames.has(f.name)&&isCheckedClean(f)).forEach(f=>{
     if(!importQueue.find(q=>q.name===f.name))
-      importQueue.push({name:f.name,size:f.size||'',modified:f.modified||'',status:'pending',detail:''});
+      importQueue.push({name:f.name,size:f.size||'',modified:f.modified||'',status:'pending',detail:'',expected:sheetRowCount(f.name)});
   });
   renderQueue();
   renderFileListUI();
@@ -1482,7 +1482,7 @@ function renderQueue(){
     const [badgeCls,badgeTxt]=statusMap[q.status]||statusMap.pending;
     const removable=q.status!=='processing';
     const showDetail=q.detail&&(q.status==='error'||q.status==='flagged'||(q.status==='imported'&&q.verified));
-    const detailCls=q.status==='error'?'qd-error':q.status==='imported'?'qd-imported':'qd-flagged';
+    const detailCls=q.status==='error'?'qd-error':(q.status==='imported'&&!q.mismatch)?'qd-imported':'qd-flagged';
     return `<div class="queue-row qs-${q.status}">
       <span class="queue-name" title="${esc(q.name)}">${esc(q.name)}</span>
       <span class="queue-badge ${badgeCls}">${badgeTxt}</span>
@@ -1623,6 +1623,12 @@ function notionRowCountFor(name){
   const key=normFileName(name);
   return allEntries.filter(e=>normFileName(e.sourceFile)===key).length;
 }
+// Rows the check found in the spreadsheet (rows with a date), or null if unknown.
+function sheetRowCount(name){
+  const vr=validationResults[name];
+  const n=vr&&Number(vr.total_rows);
+  return Number.isFinite(n)&&n>0?n:null;
+}
 function verifyImportsInNotion(){
   if(!_notionLoadComplete) return; // can't prove anything from a partial load
   let changed=false;
@@ -1631,7 +1637,17 @@ function verifyImportsInNotion(){
     const n=notionRowCountFor(q.name);
     q.verified=true; changed=true;
     if(n>0){
-      q.detail=n+' row'+(n===1?'':'s')+' confirmed in Notion';
+      const exp=q.expected;
+      if(exp==null){
+        q.detail=n+' row'+(n===1?'':'s')+' confirmed in Notion';
+      } else if(n===exp){
+        q.detail=n+'/'+exp+' rows confirmed in Notion';
+      } else {
+        // Imported, but the counts disagree — e.g. a row dropped for blank hours.
+        q.mismatch=true;
+        q.detail=n+'/'+exp+' rows in Notion — '+(n<exp?(exp-n)+' spreadsheet row'+(exp-n===1?'':'s')+' not imported; check the file':'more rows than the spreadsheet; check for duplicates');
+        toast(q.name+': '+n+' of '+exp+' rows in Notion','w');
+      }
     } else {
       q.status='error';
       q.detail='Make reported imported, but no rows found in Notion — do not file it; tell Greig';
