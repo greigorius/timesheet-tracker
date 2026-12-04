@@ -61,6 +61,9 @@ body{background:var(--bg);color:var(--text);font-family:var(--sans);line-height:
 .tab-btn.active{color:var(--blue-bright);border-bottom-color:var(--blue)}
 .tab-pane{display:none}
 .tab-pane.active{display:flex;flex-direction:column;gap:14px;flex:1;min-height:0;overflow-y:auto}
+/* Panels keep their full height (no shrinking/clipping) — long Inbox, Needs Review
+   and queue lists show in full and the tab scrolls as a whole instead. */
+.tab-pane.active>*{flex-shrink:0}
 /* Hours Log and Overview panes manage their own internal scroll regions
    (a full-height table, and a scrollable area above a docked export bar)
    rather than scrolling the whole pane. */
@@ -399,7 +402,7 @@ td.dim{color:var(--muted)}
 .recon.bad .recon-h{color:var(--red-bright)}
 .recon.good .recon-h{color:var(--green)}
 .recon-note{padding:0 10px 8px;color:var(--dim);line-height:1.5}
-.recon-list{padding:0 10px 8px;font-family:var(--mono);font-size:10.5px;line-height:1.7;max-height:180px;overflow:auto}
+.recon-list{padding:0 10px 8px;font-family:var(--mono);font-size:10.5px;line-height:1.7}
 .queue-row.qs-processing{border-color:var(--blue)}
 .queue-row.qs-imported{border-color:rgba(16,185,129,.4);background:rgba(16,185,129,.04)}
 .queue-row.qs-flagged{border-color:rgba(245,158,11,.4);background:rgba(245,158,11,.04)}
