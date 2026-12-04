@@ -391,6 +391,15 @@ td.dim{color:var(--muted)}
 .queue-detail{flex-basis:100%;font-family:var(--mono);font-size:10px;line-height:1.4;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-top:1px}
 .queue-detail.qd-error{color:var(--red-bright)}
 .queue-detail.qd-flagged{color:var(--amber)}
+.queue-detail.qd-imported{color:var(--green)}
+.recon{margin:10px 0 0;border:1px solid var(--border);border-radius:4px;font-size:11px}
+.recon.bad{border-color:var(--red);background:var(--red-dim)}
+.recon.good{border-color:var(--green-dim)}
+.recon-h{padding:8px 10px;font-weight:600;display:flex;gap:8px;align-items:center}
+.recon.bad .recon-h{color:var(--red-bright)}
+.recon.good .recon-h{color:var(--green)}
+.recon-note{padding:0 10px 8px;color:var(--dim);line-height:1.5}
+.recon-list{padding:0 10px 8px;font-family:var(--mono);font-size:10.5px;line-height:1.7;max-height:180px;overflow:auto}
 .queue-row.qs-processing{border-color:var(--blue)}
 .queue-row.qs-imported{border-color:rgba(16,185,129,.4);background:rgba(16,185,129,.04)}
 .queue-row.qs-flagged{border-color:rgba(245,158,11,.4);background:rgba(245,158,11,.04)}
@@ -534,6 +543,7 @@ td.dim{color:var(--muted)}
         <div class="file-list" id="fileList">
           <div class="empty" style="padding:16px">Loading Inbox and Needs Review files…</div>
         </div>
+        <div id="reconBox"></div>
       </div>
 
       <!-- COL 2: Import queue -->
@@ -1047,6 +1057,8 @@ async function scanInbox(){
 }
 
 let scannedFiles=[];
+let processedFiles=null; // files in Dropbox /Processed, from the scan (null = not available)
+let _notionLoadComplete=false; // true only when every Notion row loaded without error
 let importedFileNames=new Set(); // files successfully imported this session — hidden from Col 1
 let validationResults={}; // filename → {state:'none'|'checking'|'ok'|'warn'|'err', ...data}
 
@@ -1058,6 +1070,9 @@ function renderFileList(raw){
   // UI can group them under their own section.
   const inboxArr=Array.isArray(raw)?raw:(raw&&Array.isArray(raw.files)?raw.files:Array.isArray(raw.items)?raw.items:[]);
   const reviewArr=(raw&&Array.isArray(raw.needsReview))?raw.needsReview:[];
+  // Processed folder listing (for the "processed but not in Notion" check).
+  // null = the scan didn't send one, so the check can't run.
+  processedFiles=(raw&&Array.isArray(raw.processed))?raw.processed.filter(f=>f&&f.name):null;
   const inboxFiles=inboxArr.filter(f=>f&&f.name).map(f=>Object.assign({},f,{folder:'Inbox'}));
   const reviewFiles=reviewArr.filter(f=>f&&f.name).map(f=>Object.assign({},f,{folder:'Needs Review'}));
   // On refresh, keep a file's check result and tick only if it is the same
@@ -1089,6 +1104,7 @@ function renderFileList(raw){
   }
 
   renderFileListUI();
+  renderReconcile();
   document.getElementById('step1num').className='step-num done';
 
   // ── Validate every file live, one at a time ─────────────────────────────────
@@ -1282,7 +1298,7 @@ function renderFileListUI(){
       badge=`<span class="compat-badge checking"><span class="spin" style="width:8px;height:8px;border-width:1px;margin-right:3px"></span>Checking</span>`;
     } else if(vr.state==='ok'){
       const notionNote=vr.notion_available===false?' (structure only)':'';
-      badge=`<span class="compat-badge ok" title="No issues found${notionNote}">✓ Valid${notionNote}</span>`;
+      badge=`<span class="compat-badge ok" title="Passed checks${notionNote}. NOT in Notion yet — queue it and press Start Import.">✓ Checked · not imported${notionNote}</span>`;
     } else if(vr.state==='warn'||vr.state==='err'){
       const n=vr.issue_count||1;
       const cls=vr.state==='err'?'err':'warn';
@@ -1455,14 +1471,14 @@ function renderQueue(){
     const statusMap={
       pending:    ['qb-pending','Queued'],
       processing: ['qb-processing','<span class="spin" style="width:9px;height:9px;border-width:1.5px"></span>Processing…'],
-      imported:   ['qb-imported','✓ Imported'],
+      imported:   ['qb-imported','✓ Imported to Notion'],
       flagged:    ['qb-flagged','⚠ Flagged — in Inbox'],
       error:      ['qb-error','✗ Error'],
     };
     const [badgeCls,badgeTxt]=statusMap[q.status]||statusMap.pending;
     const removable=q.status!=='processing';
-    const showDetail=q.detail&&(q.status==='error'||q.status==='flagged');
-    const detailCls=q.status==='error'?'qd-error':'qd-flagged';
+    const showDetail=q.detail&&(q.status==='error'||q.status==='flagged'||(q.status==='imported'&&q.verified));
+    const detailCls=q.status==='error'?'qd-error':q.status==='imported'?'qd-imported':'qd-flagged';
     return `<div class="queue-row qs-${q.status}">
       <span class="queue-name" title="${esc(q.name)}">${esc(q.name)}</span>
       <span class="queue-badge ${badgeCls}">${badgeTxt}</span>
@@ -1576,10 +1592,71 @@ async function startImport(){
   statusEl.textContent='Done — '+parts.join(', ')+'.';
 
   renderQueue();
-  if(nImported||nFlagged) await sleep(800), loadData();
+  if(nImported||nFlagged){ await sleep(800); await loadData(); }
+  verifyImportsInNotion();
 }
 
 function sleep(ms){return new Promise(r=>setTimeout(r,ms))}
+
+// ── Import proof ──────────────────────────────────────────────────────────────
+// Make saying "imported" isn't taken on trust: after the Notion data reloads,
+// each imported file must actually have rows in the Timesheets database whose
+// Source File matches it. If it has none, the queue says so in red.
+function normFileName(n){
+  // Dropbox autorename adds " (1)" etc. before the extension; Notion stores the original name.
+  return String(n||'').trim().replace(/ \(\d+\)(\.[^.]+)$/,'$1').toLowerCase();
+}
+function notionRowCountFor(name){
+  const key=normFileName(name);
+  return allEntries.filter(e=>normFileName(e.sourceFile)===key).length;
+}
+function verifyImportsInNotion(){
+  if(!_notionLoadComplete) return; // can't prove anything from a partial load
+  let changed=false;
+  importQueue.forEach(q=>{
+    if(q.status!=='imported'||q.verified) return;
+    const n=notionRowCountFor(q.name);
+    q.verified=true; changed=true;
+    if(n>0){
+      q.detail=n+' row'+(n===1?'':'s')+' confirmed in Notion';
+    } else {
+      q.status='error';
+      q.detail='Make reported imported, but no rows found in Notion — do not file it; tell Greig';
+      toast(q.name+': no rows found in Notion','e');
+    }
+  });
+  if(changed) renderQueue();
+  renderReconcile();
+}
+
+// ── Processed vs Notion reconciliation ───────────────────────────────────────
+// Every file in Dropbox /Processed should have rows in Notion. Any that don't
+// were moved there without being imported (e.g. filed by hand) — list them
+// loudly so they can be moved back to the Inbox and imported.
+const RECON_DAYS=60; // only look at recent files, so long-past history doesn't swamp the list
+function renderReconcile(){
+  const box=document.getElementById('reconBox');
+  if(!box) return;
+  if(processedFiles===null){ box.innerHTML=''; return; }
+  if(!_notionLoadComplete){
+    box.innerHTML='<div class="recon"><div class="recon-h"><span class="spin" style="width:9px;height:9px;border-width:1.5px"></span>Checking Processed folder against Notion…</div></div>';
+    return;
+  }
+  const cutoff=new Date(Date.now()-RECON_DAYS*864e5).toISOString().slice(0,10);
+  const recent=processedFiles.filter(f=>!f.modified||String(f.modified).slice(0,10)>=cutoff);
+  const inNotion=new Set(allEntries.map(e=>normFileName(e.sourceFile)).filter(Boolean));
+  const missing=recent.filter(f=>!inNotion.has(normFileName(f.name)))
+    .sort((a,b)=>String(b.modified||'').localeCompare(String(a.modified||'')));
+  if(!missing.length){
+    box.innerHTML=`<div class="recon good"><div class="recon-h">✓ All ${recent.length} file${recent.length===1?'':'s'} in Processed (last ${RECON_DAYS} days) are in Notion</div></div>`;
+    return;
+  }
+  box.innerHTML=`<div class="recon bad">
+    <div class="recon-h">✗ ${missing.length} file${missing.length===1?'':'s'} in Processed but NOT in Notion</div>
+    <div class="recon-note">These were moved to Processed without being imported, so their hours are missing. Move them back to the Inbox in Dropbox, press Refresh, check them and import them. Files should only ever reach Processed through Start Import.</div>
+    <div class="recon-list">${missing.map(f=>esc(f.name)+(f.modified?' <span style="color:var(--dim)">· '+esc(String(f.modified).slice(0,10))+'</span>':'')).join('<br>')}</div>
+  </div>`;
+}
 
 // ─────────────────────────────────────────────────────────
 // DATA
@@ -1598,6 +1675,7 @@ let _loadDemoFallback = false; // nothing loaded at all — showing demo data in
 async function loadData(){
   allEntries = [];
   _loadPartial = false;
+  _notionLoadComplete = false;
   _loadDemoFallback = false;
   const gen = ++_loadGen;
   // Show immediate loading state in the table
@@ -1611,6 +1689,7 @@ async function loadData(){
   if(useLive){
     try{
       await streamNotionEntries(onPageLoaded, gen);
+      if(_loadGen === gen){ _notionLoadComplete = true; renderReconcile(); }
     }catch(e){
       if(_loadGen !== gen) return; // superseded — discard
       if(allEntries.length){
